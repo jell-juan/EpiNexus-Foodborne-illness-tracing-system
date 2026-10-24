@@ -117,8 +117,9 @@ def norm(s: str) -> str:
 class RegistryIndex:
     """Retrieves restaurant records (name, registration_id, location, tier)."""
 
-    def __init__(self, records: Optional[list] = None):
+    def __init__(self, records: Optional[list] = None, dishes: Optional[dict] = None):
         self.records = [dict(r) for r in (records if records is not None else DEMO_REGISTRY)]
+        self.db_dishes = {norm(k): list(v) for k, v in (dishes or {}).items()}  # dish name -> ingredient names
         docs = [self._grams(norm(r["name"])) for r in self.records]
         df = Counter(g for d in docs for g in set(d))
         n = len(docs)
@@ -192,25 +193,21 @@ class RegistryIndex:
 
 
 def load_registry_from_sample_db() -> RegistryIndex:
-    """Best-effort adapter for sample_db.load_sample_database().
-    Schema was not visible when this was written, so it is deliberately tolerant."""
+    """Registry built from sample_db.load_sample_database() -> (nodes, edges).
+    Restaurants become registry records; Dish nodes plus their 'contains' edges become dishes
+    whose ingredient names match the graph's Ingredient nodes exactly."""
     try:
         from sample_db import load_sample_database
-        db = load_sample_database()
-        nodes = db[0] if isinstance(db, (tuple, list)) else db.get("nodes", db)
-        items = nodes.values() if isinstance(nodes, dict) else nodes
-        recs = []
-        for n in items:
-            if str(n.get("type", n.get("node_type", ""))).lower() != "restaurant":
-                continue
-            recs.append({
-                "name": n.get("name") or n.get("id"),
-                "registration_id": n.get("registration_id") or n.get("licence") or n.get("license"),
-                "location": n.get("location") or n.get("area") or n.get("locality") or "",
-                "tier": n.get("tier", n.get("registration_tier")),
-                "node_id": n.get("id"),
-            })
-        return RegistryIndex(recs) if recs else RegistryIndex()
+        nodes, edges = load_sample_database()
+        by_id = {n["id"]: n for n in nodes}
+        recs = [{"name": n["name"], "registration_id": n.get("registration_id"), "location": n.get("location", ""),
+                 "tier": n.get("tier"), "node_id": n["id"]} for n in nodes if n.get("type") == "restaurant"]
+        dishes = {}
+        for n in nodes:
+            if n.get("type") == "dish":
+                dishes[n["name"]] = [by_id[e["target"]]["name"] for e in edges
+                                     if e.get("relation") == "contains" and e["source"] == n["id"] and e["target"] in by_id]
+        return RegistryIndex(recs, dishes) if recs else RegistryIndex()
     except Exception:
         return RegistryIndex()
 
@@ -242,11 +239,13 @@ def extract_symptoms(text: str) -> list:
     return found
 
 
-def extract_dish(text: str):
-    """-> (dish|None, ingredients[], confidence)"""
+def extract_dish(text: str, extra: Optional[dict] = None):
+    """-> (dish|None, inferred_ingredients[], stated_ingredients[], confidence).
+    `extra` = {normalized dish name: [ingredients]} from the graph database."""
     toks = norm(text).split()
     best = (0.0, None)
-    for dish, (_, aliases) in DISH_KB.items():
+    kb = {**DISH_KB, **{k: (v, []) for k, v in (extra or {}).items()}}
+    for dish, (_, aliases) in kb.items():
         for variant in [dish] + aliases:
             L = len(variant.split())
             for size in {max(1, L - 1), L, L + 1}:
@@ -259,16 +258,16 @@ def extract_dish(text: str):
                     if r >= 0.84 and score > best[0]:
                         best = (score, dish)
     stated = [INGREDIENT_WORDS[w] for w in toks if w in INGREDIENT_WORDS]
+    stated = list(dict.fromkeys(stated))
     if best[1]:
-        ing = list(dict.fromkeys(DISH_KB[best[1]][0] + stated))
-        return best[1], ing, min(1.0, best[0])
+        return best[1], list(kb[best[1]][0]), stated, min(1.0, best[0])
     m = re.search(r"\b(?:ate|had|eaten|ordered|tried|having|eating)\s+(?:a|an|the|some|my)?\s*"
                   r"([a-z][a-z ]{2,28}?)(?=\s+(?:at|from|in|yesterday|today|last|and|which|but|near)\b|[,.]|$)", text.lower())
     if m and not extract_symptoms(m.group(1)) and not re.search(EAT_VERBS, m.group(1)):
         cand = m.group(1).strip()
         if cand not in {"it", "food", "something", "dinner", "lunch", "breakfast", "there"}:
-            return cand, list(dict.fromkeys(stated)), 0.45
-    return None, list(dict.fromkeys(stated)), 0.0
+            return cand, [], stated, 0.45
+    return None, [], stated, 0.0
 
 
 def extract_severity_cues(text: str) -> dict:
@@ -364,7 +363,7 @@ def extract_consumed_at(text: str, now: datetime) -> Optional[datetime]:
 class Complaint:
     def __init__(self):
         self.dish = self.restaurant_name = self.location = self.registration_id = None
-        self.ingredients: list = []
+        self.ingredients: dict = {}  # name -> confidence
         self.symptoms: list = []
         self.consumed_at: Optional[datetime] = None
         self.num_affected: Optional[int] = None
@@ -397,10 +396,16 @@ class Complaint:
         out = {
             "restaurant_name": self.restaurant_name, "location": self.location,
             "registration_id": self.registration_id, "dish": self.dish,
-            "ingredients": self.ingredients, "symptoms": self.symptoms,
-            "severity": sev, "severity_label": "mild" if sev < .35 else "moderate" if sev < .65 else "severe",
+            # GraphBuilder contract: list of {name, confidence}; confidence gates dish->ingredient edges
+            "inferred_ingredients": [{"name": n, "confidence": round(v, 2)} for n, v in self.ingredients.items()],
+            "symptoms": self.symptoms,
+            # GraphBuilder/GNN contract: integer 1-10 (features use severity/10); 0-1 score kept alongside
+            "severity": max(1, min(10, round(1 + 9 * sev))), "severity_score": sev,
+            "severity_label": "mild" if sev < .35 else "moderate" if sev < .65 else "severe",
             "confidence": self.confidence(), "reported_at": reported_at.isoformat(timespec="seconds"),
         }
+        if self.tier is not None:
+            out["registration_tier"] = int(self.tier)
         if self.consumed_at:
             out["consumed_at"] = self.consumed_at.isoformat(timespec="seconds")
         if self.num_affected:
@@ -421,18 +426,20 @@ class ComplaintParser:
                 continue
             if f" {loc} " in n and loc not in ex:
                 return loc.title()
-        m = re.search(r"\b(?:in|near|around|at|from)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)", text)
-        bad = set(_WD) | {"i", "yesterday", "today", "monday", "hotel", "restaurant"}
-        if m and norm(m.group(1)) not in bad and norm(m.group(1)) not in ex and norm(m.group(1)).split()[0] not in GENERIC_NAME_WORDS:
+        bad = set(_WD) | {"i", "yesterday", "today", "hotel", "restaurant"}
+        for m in re.finditer(r"\b(?:in|near|around|at|from)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)", text):
+            cand = norm(m.group(1))
+            if cand in bad or cand in ex or cand.split()[0] in GENERIC_NAME_WORDS or (ex and cand.split()[0] in ex.split()):
+                continue
             return m.group(1)
         return None
 
     # -- restaurant ---------------------------------------------------------
     def _restaurant(self, text: str, c: Complaint, location: Optional[str]):
         reg = self.registry
-        m = re.search(r"\b(\d{14})\b", text)
-        if m and m.group(1) in reg.by_id:
-            rec = reg.by_id[m.group(1)]
+        m = re.search(r"\b(\d{14}|FSSAI-[A-Z]-\d+)\b", text, re.I)
+        if m and (m.group(1) in reg.by_id or m.group(1).upper() in reg.by_id):
+            rec = reg.by_id.get(m.group(1)) or reg.by_id[m.group(1).upper()]
             return rec["name"], rec, 1.0, []
         score, hits = reg.find_in_text(text)
         if hits:
@@ -454,15 +461,16 @@ class ComplaintParser:
     # -- main ---------------------------------------------------------------
     def update(self, c: Complaint, text: str, now: datetime, expected: Optional[list] = None) -> Complaint:
         """Merge information from one user message into the complaint state."""
-        loc = self._location(text)
-        name, rec, rconf, amb = self._restaurant(text, c, loc or c.location)
+        name, rec, rconf, amb = self._restaurant(text, c, c.location)
+        loc = self._location(text, exclude=name or c.restaurant_name or "")
+        if loc and (amb or (name and rec is None)):  # location may disambiguate / resolve the restaurant
+            name, rec, rconf, amb = self._restaurant(text, c, loc)
         # keep restaurant-name words ("Burger Barn", "Misal House") from being read as dishes
         name_toks = norm(name).split() if name else []
         dish_text = " ".join(w for w in text.split()
                              if not any(SequenceMatcher(None, norm(w), t).ratio() >= .8 for t in name_toks if norm(w)))
-        dish, ing, dconf = extract_dish(dish_text)
-        if loc and name and norm(loc) in norm(name) and rec is None:
-            loc = self._location(text, exclude=name)
+        db_dishes = self.registry.db_dishes
+        dish, inferred, stated, dconf = extract_dish(dish_text, db_dishes)
 
         # single-slot answers ("Kothrud", "Hotel Sagar", "vada pav")
         if expected and len(expected) == 1:
@@ -477,15 +485,19 @@ class ComplaintParser:
 
         if dish and (not c.dish or dconf >= c.conf["dish"]):
             if dish != c.dish:
-                c.ingredients = []  # new dish -> drop ingredients inferred from the old one
+                c.ingredients = {}  # new dish -> drop ingredients inferred from the old one
             c.dish, c.conf["dish"] = dish, dconf
-        c.ingredients = list(dict.fromkeys(c.ingredients + ing))
+            base = 0.9 if norm(dish) in db_dishes else 0.65  # DB-linked dishes are better grounded
+            for n in inferred:
+                c.ingredients[n] = max(c.ingredients.get(n, 0), round(base * min(1.0, .6 + .4 * dconf), 2))
+        for n in stated:
+            c.ingredients[n] = 1.0  # user said it explicitly
         if loc and (not c.location or (expected and "location" in expected)):
             c.location = loc
         if name and (not c.restaurant_name or rconf >= c.conf["restaurant"] or (expected and "restaurant_name" in expected)):
             c.restaurant_name, c.conf["restaurant"] = name, rconf
             c.ambiguous = amb
-            stated_id = re.search(r"\b\d{14}\b", text)
+            stated_id = re.search(r"\b(?:\d{14}|FSSAI-[A-Z]-\d+)\b", text, re.I)
             c.registration_id = rec.get("registration_id") if rec else (stated_id.group(0) if stated_id else None)
             c.tier = rec.get("tier") if rec else None
             if rec and not c.location and rec.get("location"):
@@ -512,7 +524,7 @@ class ComplaintParser:
 class ChatSession:
     """One user conversation. Call handle(message) per turn."""
 
-    def __init__(self, registry: Optional[RegistryIndex] = None, now_fn: Callable[[], datetime] = datetime.now):
+    def __init__(self, registry: Optional[RegistryIndex] = None, now_fn: Callable[[], datetime] = lambda: datetime.now().astimezone()):
         self.parser = ComplaintParser(registry)
         self.now_fn = now_fn
         self.complaint = Complaint()
@@ -571,7 +583,7 @@ class ChatSession:
 
 def parse_complaint(text: str, registry: Optional[RegistryIndex] = None, now: Optional[datetime] = None) -> dict:
     """One-shot helper: parse a single message into a (possibly incomplete) complaint JSON."""
-    now = now or datetime.now()
+    now = now or datetime.now().astimezone()
     p = ComplaintParser(registry)
     c = p.update(Complaint(), text, now)
     out = c.to_json(now)

@@ -13,7 +13,7 @@ def run(msgs):
 
 # 1 complete in one message, registry match, negation, time
 r = run(["I ate chicken biryani at Hotel Sagar in Kothrud yesterday night, started vomiting 3 hours ago and have diarrhoea. No fever."])
-c = r["complaint"]; assert c["registration_id"] == "11521012000123" and "fever" not in c["symptoms"]
+c = r["complaint"]; assert c["registration_id"] == "11521012000123" and "fever" not in c["symptoms"] and 1 <= c["severity"] <= 10
 assert c["consumed_at"] == "2026-10-22T21:00:00" and c["dish"] == "chicken biryani"
 # 2 missing slots, slot filling over turns, chain disambiguation
 r = run(["I got food poisoning, vomiting and fever", "vada pav", "Burger Barn", "Baner"])
