@@ -11,15 +11,18 @@ that calls GNNModel.predict() and turns "model not ready" into a controlled resp
 import uuid
 from typing import Callable, Optional
 from flask import Blueprint, jsonify, request
+from llm_extractor import LLMExtractor
 from nlp_complaint import ChatSession, RegistryIndex, GREETING, load_registry_from_sample_db
 
 chat_bp = Blueprint("chat", __name__)
-_state = {"registry": None, "submit": None, "sessions": {}}
+_state = {"registry": None, "submit": None, "llm": None, "sessions": {}}
 
 
-def init_chat(registry: Optional[RegistryIndex] = None, submit_fn: Optional[Callable[[dict], dict]] = None):
+def init_chat(registry: Optional[RegistryIndex] = None, submit_fn: Optional[Callable[[dict], dict]] = None, llm="auto"):
+    """llm="auto": use the local Qwen fallback only if llama-cpp-python and the model file exist; None disables it."""
     _state["registry"] = registry or load_registry_from_sample_db()
     _state["submit"] = submit_fn
+    _state["llm"] = LLMExtractor.from_env() if llm == "auto" else llm
 
 
 @chat_bp.get("/api/chat/greeting")
@@ -36,7 +39,7 @@ def chat():
     if _state["registry"] is None:
         init_chat()
     sid = body.get("session_id") or uuid.uuid4().hex
-    sess = _state["sessions"].setdefault(sid, ChatSession(_state["registry"]))
+    sess = _state["sessions"].setdefault(sid, ChatSession(_state["registry"], llm=_state["llm"]))
     out = sess.handle(msg)
     out["session_id"] = sid
     out["analysis"] = None

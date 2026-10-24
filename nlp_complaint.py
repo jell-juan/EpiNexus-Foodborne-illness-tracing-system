@@ -371,6 +371,7 @@ class Complaint:
         self.conf = {"dish": 0.0, "restaurant": 0.0}
         self.ambiguous: list = []  # restaurant records awaiting location
         self.tier = None
+        self.llm_used = False
 
     @property
     def missing(self) -> list:
@@ -402,7 +403,8 @@ class Complaint:
             # GraphBuilder/GNN contract: integer 1-10 (features use severity/10); 0-1 score kept alongside
             "severity": max(1, min(10, round(1 + 9 * sev))), "severity_score": sev,
             "severity_label": "mild" if sev < .35 else "moderate" if sev < .65 else "severe",
-            "confidence": self.confidence(), "reported_at": reported_at.isoformat(timespec="seconds"),
+            "confidence": self.confidence(), "nlp_method": "rules+llm" if self.llm_used else "rules",
+            "reported_at": reported_at.isoformat(timespec="seconds"),
         }
         if self.tier is not None:
             out["registration_tier"] = int(self.tier)
@@ -414,8 +416,41 @@ class Complaint:
 
 
 class ComplaintParser:
-    def __init__(self, registry: Optional[RegistryIndex] = None):
+    def __init__(self, registry: Optional[RegistryIndex] = None, llm=None):
         self.registry = registry or RegistryIndex()
+        self.llm = llm  # optional LLMExtractor (llm_extractor.py); duck-typed: .extract(text) -> dict|None
+
+    # -- LLM fallback ---------------------------------------------------------
+    def _llm_fill(self, c: Complaint, text: str) -> None:
+        """Ask the local LLM only for what the rules missed; never overwrite rule results."""
+        try:
+            out = self.llm.extract(text)
+        except Exception:
+            out = None
+        if not out:
+            return
+        used = False
+        if not c.dish and out.get("dish"):
+            c.dish, c.conf["dish"], used = out["dish"], 0.5, True
+            for n in self.registry.db_dishes.get(norm(c.dish), []):
+                c.ingredients[n] = max(c.ingredients.get(n, 0), 0.6)
+        if not c.restaurant_name and out.get("restaurant_name"):
+            rec, sc, amb = self.registry.resolve(out["restaurant_name"], c.location)
+            c.restaurant_name = rec["name"] if rec else (amb[0]["name"] if amb else out["restaurant_name"])
+            c.conf["restaurant"], c.ambiguous, used = (sc if (rec or amb) else 0.4), amb, True
+            c.registration_id = rec.get("registration_id") if rec else None
+            c.tier = rec.get("tier") if rec else None
+            if rec and not c.location and rec.get("location"):
+                c.location = rec["location"]
+        if not c.location and out.get("location"):
+            c.location, used = out["location"], True
+        for sym in out.get("symptoms", []):
+            if sym not in c.symptoms:
+                c.symptoms.append(sym); used = True
+        for n in out.get("ingredients", []):
+            if n not in c.ingredients:
+                c.ingredients[n] = 0.5; used = True
+        c.llm_used |= used
 
     # -- location -----------------------------------------------------------
     def _location(self, text: str, exclude: str = "") -> Optional[str]:
@@ -515,6 +550,8 @@ class ComplaintParser:
         c.hospital |= cues["hospital"]; c.strong |= cues["strong"]; c.mild |= cues["mild"]
         c.num_affected = extract_num_affected(text) or c.num_affected
         c.consumed_at = extract_consumed_at(text, now) or c.consumed_at
+        if self.llm and (c.missing or not c.symptoms):
+            self._llm_fill(c, text)
         return c
 
 
@@ -524,8 +561,9 @@ class ComplaintParser:
 class ChatSession:
     """One user conversation. Call handle(message) per turn."""
 
-    def __init__(self, registry: Optional[RegistryIndex] = None, now_fn: Callable[[], datetime] = lambda: datetime.now().astimezone()):
-        self.parser = ComplaintParser(registry)
+    def __init__(self, registry: Optional[RegistryIndex] = None, now_fn: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+                 llm=None):
+        self.parser = ComplaintParser(registry, llm)
         self.now_fn = now_fn
         self.complaint = Complaint()
         self.expected: list = []
@@ -550,7 +588,7 @@ class ChatSession:
         self.turns += 1
         msg = (message or "").strip()
         if re.fullmatch(r"(?:reset|restart|new complaint|start over)", msg.lower()):
-            self.__init__(self.parser.registry, self.now_fn)
+            self.__init__(self.parser.registry, self.now_fn, self.parser.llm)
             return self._resp("Okay, starting fresh. " + GREETING, False)
         before = (self.complaint.dish, self.complaint.restaurant_name, self.complaint.location, tuple(self.complaint.symptoms))
         self.parser.update(self.complaint, msg, now, expected=self.expected or None)
@@ -581,10 +619,10 @@ class ChatSession:
                 "complaint": complaint if ready else c.to_json(self.now_fn())}
 
 
-def parse_complaint(text: str, registry: Optional[RegistryIndex] = None, now: Optional[datetime] = None) -> dict:
+def parse_complaint(text: str, registry: Optional[RegistryIndex] = None, now: Optional[datetime] = None, llm=None) -> dict:
     """One-shot helper: parse a single message into a (possibly incomplete) complaint JSON."""
     now = now or datetime.now().astimezone()
-    p = ComplaintParser(registry)
+    p = ComplaintParser(registry, llm)
     c = p.update(Complaint(), text, now)
     out = c.to_json(now)
     out["missing"] = c.missing
