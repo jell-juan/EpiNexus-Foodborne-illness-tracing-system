@@ -1,0 +1,4 @@
+# Local secrets and account data: never commit these
+users.json
+.secret_key
+__pycache__/
