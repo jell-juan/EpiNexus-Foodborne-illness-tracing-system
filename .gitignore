@@ -430,3 +430,5 @@ FodyWeavers.xsd
 .venv/
 complaint_probability_maps.json
 __pycache__/
+models/
+*.gguf

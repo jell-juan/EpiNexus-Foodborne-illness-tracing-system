@@ -1,2 +1,6 @@
 torch>=2.1
 flask>=3.0
+huggingface_hub>=0.20
+# Chat LLM (local Qwen2.5). On Apple Silicon install with Metal:
+#   CMAKE_ARGS="-DGGML_METAL=on" pip install llama-cpp-python
+# Or use Ollama instead and set EPINEXUS_LLM_BACKEND=ollama.

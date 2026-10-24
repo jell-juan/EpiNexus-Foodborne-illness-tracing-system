@@ -6,8 +6,7 @@
   const pct = (p) => (p == null ? "–" : (p * 100).toFixed(p < 0.1 ? 1 : 0) + "%");
   const TIER = { 0: "Basic", 1: "State", 2: "Central" };
   const TYPE = { restaurant: "Restaurant", distributor: "Distributor", farm: "Farm", dish: "Dish", ingredient: "Ingredient", unknown: "Node" };
-  const UNSURE = /\b(not sure|don'?t know|no idea|skip)\b/i;
-
+  
   async function api(path, opts = {}) {
     const res = await fetch(path, { headers: { "Content-Type": "application/json" }, credentials: "same-origin", ...opts,
       body: opts.body ? JSON.stringify(opts.body) : undefined });
@@ -38,18 +37,21 @@
   const sevPill = (s) => { s = Number(s) || 0; const c = s >= 8 ? "p-crit" : s >= 5 ? "p-warn" : "p-mute"; return `<span class="pill ${c}">Severity ${s}/10</span>`; };
 
   /* ================================================= meta / status */
-  let META = { restaurants: [], dishes: [], model_trained: false };
+  let META = { restaurants: [], dishes: [], model_trained: false, llm: { ready: false } };
   async function loadMeta() {
     try { META = await api("/api/meta"); } catch (_) { /* keep defaults */ }
-    const dot = $("#model-dot");
-    dot.classList.toggle("ok", !!META.model_trained); dot.classList.toggle("bad", !META.model_trained);
-    dot.title = META.model_trained ? "Trained model loaded" : "No trained checkpoint loaded";
+    const dot = $("#model-dot"), llmOk = !!(META.llm && META.llm.ready), ok = META.model_trained && llmOk;
+    dot.classList.toggle("ok", ok); dot.classList.toggle("bad", !ok);
+    dot.title = `GNN: ${META.model_trained ? "trained model loaded" : "no checkpoint"} · Chat LLM: ${llmOk ? (META.llm.model + " via " + META.llm.backend) : (META.llm?.detail || "not available")}`;
+    const warn = $("#llm-warning");
+    if (warn) { warn.hidden = llmOk; warn.textContent = llmOk ? "" : `The chatbot's language model isn't running yet: ${META.llm?.detail || ""}`; }
     renderChips();
   }
 
-  /* ================================================= chatbot */
-  const chat = { messages: [], answers: {}, asked: [], awaiting: null, busy: false };
+  /* ================================================= chatbot (LLM runs the conversation on the server) */
+  const chat = { missing: null, busy: false };
   const thread = $("#thread");
+  const symLabel = (s) => String(s).replace(/_/g, " ");
 
   function addMsg(role, html, cls = "") {
     const el = document.createElement("div");
@@ -57,12 +59,13 @@
     thread.appendChild(el); thread.scrollTop = thread.scrollHeight;
     return el;
   }
-  function resetChat() { chat.messages = []; chat.answers = {}; chat.asked = []; chat.awaiting = null; }
+  function resetChat() { chat.missing = null; api("/api/chat/reset", { method: "POST" }).catch(() => {}); }
 
   function suggestions() {
-    if (chat.awaiting === "restaurant_name") return [...META.restaurants.map((r) => r.name), "Not sure"];
-    if (chat.awaiting === "location") return ["Pune", "Mumbai", "Nashik", "Satara", "Not sure"];
-    if (chat.awaiting === "dish") return [...META.dishes, "Not sure"];
+    const next = chat.missing && chat.missing[0];
+    if (next === "restaurant_name") return META.restaurants.map((r) => r.name);
+    if (next === "location") return ["Pune", "Mumbai", "Baner", "Kothrud"];
+    if (next === "dish") return [...META.dishes, "I'm not sure"];
     const r = META.restaurants;
     return [
       `I had paneer curry at ${r[0]?.name || "Green Bowl Cafe"} last night and now I'm vomiting`,
@@ -74,10 +77,9 @@
     $("#chips").innerHTML = suggestions().map((s) => `<button type="button">${esc(s)}</button>`).join("");
   }
 
-  function filedCard(c, top) {
-    const ing = (c.inferred_ingredients || []).map((i) => `${esc(i.name)} <span class="muted mono">${(+i.confidence).toFixed(2)}</span>`).join(", ") || "Unknown";
-    const json = JSON.stringify(c, null, 2);
-    return `<b>Thanks. Your complaint has been sent to the food safety team.</b>
+  function filedCard(reply, c) {
+    const ing = (c.inferred_ingredients || []).map((i) => esc(i.name)).join(", ") || "Unknown";
+    return `<b>${esc(reply || "Thanks. Your complaint has been sent to the food safety team.")}</b>
       <div class="filed">
         <dl class="kv">
           <dt>Restaurant</dt><dd>${esc(c.restaurant_name || "Not given")}</dd>
@@ -85,37 +87,29 @@
           <dt>Registration</dt><dd class="mono">${esc(c.registration_id || "Not in registry")}</dd>
           <dt>Dish</dt><dd>${esc(c.dish || "Not given")}</dd>
           <dt>Ingredients</dt><dd>${ing}</dd>
-          <dt>Symptoms</dt><dd>${esc((c.symptoms || []).join(", ") || "None reported")}</dd>
+          <dt>Symptoms</dt><dd>${esc((c.symptoms || []).map(symLabel).join(", ") || "None reported")}</dd>
           <dt>Severity</dt><dd>${sevPill(c.severity)}</dd>
           <dt>Consumed</dt><dd>${c.consumed_at ? esc(fmtTime(c.consumed_at)) : "Not stated"}</dd>
           <dt>Reported</dt><dd>${esc(fmtTime(c.reported_at))}</dd>
         </dl>
-        <details class="json"><summary>JSON sent to the GNN model</summary><pre>${esc(json)}</pre></details>
       </div>`;
   }
 
   async function send(text) {
     text = text.trim(); if (!text || chat.busy) return;
     addMsg("user", esc(text));
-    if (chat.awaiting) { if (!UNSURE.test(text)) chat.answers[chat.awaiting] = text; chat.awaiting = null; }
-    chat.messages.push(text);
     chat.busy = true; $("#composer .send").disabled = true;
-    const typing = addMsg("bot", "Reading your message…", "typing");
+    const typing = addMsg("bot", "Thinking…", "typing");
     try {
-      const r = await api("/api/chat", { method: "POST", body: { messages: chat.messages, answers: chat.answers, asked: chat.asked } });
+      const r = await api("/api/chat", { method: "POST", body: { message: text } });
       typing.remove();
-      if (r.status === "reply") { addMsg("bot", esc(r.message)); resetChat(); }
-      else if (r.status === "need_info") { chat.asked.push(r.field); chat.awaiting = r.field; addMsg("bot", esc(r.question)); }
-      else if (r.status === "filed") {
-        addMsg("bot", filedCard(r.complaint, r.top_sources), "wide");
-        if ((r.complaint.severity || 0) >= 9) addMsg("bot", "If anyone is very unwell, please see a doctor or go to the nearest hospital. This report does not replace medical care.");
-        resetChat();
-      }
+      if (r.status === "asking") { chat.missing = r.missing; addMsg("bot", esc(r.reply)); }
+      else if (r.status === "filed") { chat.missing = null; addMsg("bot", filedCard(r.reply, r.complaint), "wide"); }
     } catch (e) {
       typing.remove();
       if (e.status === 401) { leaveApp("Your session ended. Sign in again."); return; }
-      addMsg("bot", esc(e.status === 503 ? "The tracing model isn't loaded on the server yet, so I couldn't file this. An admin needs to train it first (python gnn_model.py)." : e.message));
-      chat.messages.pop();
+      addMsg("bot", esc(e.message));
+      if (e.status === 503) loadMeta();
     } finally {
       chat.busy = false; $("#composer .send").disabled = false; renderChips();
     }
@@ -213,7 +207,7 @@
   function leaveApp(message) {
     auth.user = null;
     $("#auth-view").hidden = false; $("#appbar").hidden = true; $("#chat-view").hidden = true; $("#admin-view").hidden = true;
-    $("#node-sheet").hidden = true; thread.innerHTML = ""; resetChat();
+    $("#node-sheet").hidden = true; thread.innerHTML = ""; chat.missing = null;
     document.title = "EpiNexus";
     if (message) showAuthError(message); else $("#auth-error").hidden = true;
   }

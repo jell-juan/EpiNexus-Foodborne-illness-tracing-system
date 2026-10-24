@@ -31,13 +31,42 @@ A "Continue with Google" button then appears on the sign-in page. The server ver
 
 To open it on your phone, run `HOST=0.0.0.0 python webapp/app.py` and visit `http://<your-mac-ip>:5050` on the same Wi-Fi.
 
+
+## Chat LLM (Qwen2.5, runs locally)
+
+The customer chatbot is run by a small local LLM, not rules. Each turn Qwen2.5-Instruct reads the conversation and returns schema-constrained JSON (`reply`, `complaint`, `complete`). `llm_chat.py` then checks that output before it reaches the GNN:
+
+- restaurants are resolved against the FSSAI registry with `nlp_complaint.RegistryIndex` (gives `registration_id` and tier),
+- dish, restaurant and location must appear in the user's own words, so the model can't invent them,
+- symptoms are limited to the canonical list; severity is clamped to 1-10; `consumed_at` must be a recent ISO time.
+
+**Install once (Mac, venv active):**
+
+```bash
+bash webapp/setup_llm.sh          # Qwen2.5-3B (~2 GB), as in the deck
+bash webapp/setup_llm.sh 1.5b     # smaller and faster (~1 GB)
+```
+
+**Or use Ollama** (no compiling): install from ollama.com, run `ollama pull qwen2.5:3b`, then start the app with
+`EPINEXUS_LLM_BACKEND=ollama python webapp/app.py`.
+
+The dot next to your name in the header is green only when both the GNN checkpoint and the chat LLM are loaded; hover it for details. If the LLM isn't available, the chat shows a yellow banner explaining why.
+
+| Variable | Default |
+|---|---|
+| `EPINEXUS_LLM_BACKEND` | `llama_cpp` (or `ollama`) |
+| `EPINEXUS_LLM_MODEL` | `models/qwen2.5-3b-instruct-q4_k_m.gguf` |
+| `EPINEXUS_OLLAMA_MODEL` | `qwen2.5:3b` |
+
 ## Files
 
 | File | Role |
 |---|---|
 | `auth.py` | Accounts: Gmail + hashed EpiNexus password, role chosen at sign-in, optional Google sign-in |
 | `app.py` | Flask routes wrapping `GNNModel` (predict, combined map, most likely source, 24 h complaints, verified edges) |
-| `nlp.py` | `ComplaintNLP`: chat text → complaint JSON (restaurant_name, location, registration_id, dish, inferred_ingredients, symptoms, severity, consumed_at, reported_at) |
+| `llm_chat.py` | LLM chatbot: Qwen2.5 via llama-cpp-python or Ollama, registry grounding, GNN-ready complaint JSON |
+| `setup_llm.sh` | Installs llama-cpp-python (Metal) and downloads the Qwen GGUF |
+| `nlp.py` | Old rule-based extractor, no longer used (safe to delete) |
 | `templates/index.html`, `static/` | The UI |
 
 Data files are written in the repo root: `complaint_probability_maps.json` (24 h tracker) and `verified_edges.json`.
@@ -46,7 +75,9 @@ Data files are written in the repo root: `complaint_probability_maps.json` (24 h
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/chat` | `{messages, answers, asked}` → `need_info` (with the question) or `filed` (complaint + top sources) |
+| POST | `/api/chat` | `{message}` → `asking` (LLM's next question) or `filed` (complaint + GNN top sources) |
+| POST | `/api/chat/reset` | start a new complaint |
+| GET | `/api/llm/status` | chat model status |
 | POST | `/api/auth/register` | `{email, password, name, role, admin_code?}` |
 | POST | `/api/auth/login` | `{email, password, role}` |
 | POST | `/api/auth/google` | `{credential, role, admin_code?}` (only when GOOGLE_CLIENT_ID is set) |

@@ -22,7 +22,8 @@ for p in (REPO, HERE):
 
 from gnn_model import GNNModel  # noqa: E402
 from link_prior import bayesian_edge_probability  # noqa: E402
-from nlp import ComplaintNLP, QUESTIONS  # noqa: E402
+from llm_chat import LLMChatSession, LLMUnavailable, backend_from_env  # noqa: E402
+from nlp_complaint import load_registry_from_sample_db  # noqa: E402
 import auth  # noqa: E402
 from auth import admin_required, current_user, login_required  # noqa: E402
 
@@ -41,7 +42,23 @@ def _drop_superseded_edges():
 
 
 _drop_superseded_edges()
-nlp = ComplaintNLP(model.builder.nodes)
+registry = load_registry_from_sample_db()   # teammate's RegistryIndex over sample_db (RAG for the LLM)
+llm = backend_from_env(REPO)
+chat_sessions = {}                           # chat id -> LLMChatSession
+chat_lock = threading.Lock()
+
+
+def _warm_up_llm():
+    ok, _ = llm.status()
+    if ok:
+        try:
+            llm.load()
+            print(f"[EpiNexus] Chat model ready: {llm.label} via {llm.name}")
+        except Exception as exc:  # reported through /api/meta and /api/chat
+            print(f"[EpiNexus] Chat model failed to load: {exc}")
+
+
+threading.Thread(target=_warm_up_llm, daemon=True).start()
 lock = threading.Lock()
 
 def _secret_key():
@@ -77,7 +94,6 @@ def _api_error(exc):
     raise exc
 
 SOURCE_TYPES = {"restaurant", "distributor", "farm"}
-GREETING = re.compile(r"^\s*(hi|hii+|hello|hey|namaste|good (morning|afternoon|evening))\b", re.I)
 
 
 # ---------------------------------------------------------------- helpers
@@ -137,15 +153,6 @@ def edge_view(e, lookup):
     }
 
 
-def question_for(field, draft):
-    name = draft.get("restaurant_name")
-    if field == "location" and name:
-        return f"Thanks. Which city or area is {name} in?"
-    if field == "dish" and name:
-        return f"What did you eat at {name}?"
-    return QUESTIONS[field]
-
-
 # ---------------------------------------------------------------- pages
 @app.get("/")
 def index():
@@ -165,38 +172,72 @@ def meta():
         restaurants=[{"name": n["name"], "location": n.get("location")} for n in lookup.values() if n["type"] == "restaurant"],
         dishes=[n["name"] for n in lookup.values() if n["type"] == "dish"],
         model_trained=bool(getattr(model, "_trained", False)),
+        llm=llm_status(),
     )
 
 
+def llm_status():
+    ok, detail = llm.status()
+    return {"ready": ok, "backend": llm.name, "model": llm.label, "detail": detail}
+
+
 # ---------------------------------------------------------------- customer chatbot
+def _session_chat():
+    """One LLM conversation per signed-in browser session; idle ones are dropped after 2 hours."""
+    import time
+    import uuid
+    from flask import session
+    cid = session.get("chat_id")
+    with chat_lock:
+        for k in [k for k, v in chat_sessions.items() if time.time() - v.last_used > 7200]:
+            chat_sessions.pop(k, None)
+        if not cid or cid not in chat_sessions:
+            cid = cid or uuid.uuid4().hex
+            session["chat_id"] = cid
+            chat_sessions[cid] = LLMChatSession(registry, llm)
+        return chat_sessions[cid]
+
+
 @app.post("/api/chat")
 @login_required
 def chat():
     body = request.get_json(silent=True) or {}
-    messages = [str(m)[:2000] for m in body.get("messages", []) if str(m).strip()]
-    answers = {k: str(v)[:200] for k, v in (body.get("answers") or {}).items() if k in QUESTIONS and v}
-    asked = set(body.get("asked") or [])
-    if not messages:
+    message = str(body.get("message") or "").strip()
+    if not message:
         return jsonify(error="Type a message first."), 400
+    ok, detail = llm.status()
+    if not ok:
+        return jsonify(error=f"The chatbot's language model isn't available: {detail}", llm=llm_status()), 503
 
-    draft, missing = nlp.extract(messages, answers)
+    conv = _session_chat()
+    try:
+        turn = conv.handle(message)
+    except LLMUnavailable as exc:
+        return jsonify(error=str(exc), llm=llm_status()), 503
+    if not turn["ready"]:
+        return jsonify(status="asking", reply=turn["reply"], missing=turn["missing"])
 
-    if len(messages) == 1 and GREETING.match(messages[0]) and not (draft["restaurant_name"] or draft["dish"] or draft["symptoms"]):
-        return jsonify(status="reply", message="Hi! Tell me what happened: where you ate, what you had and how you're feeling.", reset=True)
-
-    still_missing = [f for f in missing if f not in asked]
-    if still_missing:
-        field = still_missing[0]
-        return jsonify(status="need_info", field=field, question=question_for(field, draft), draft=draft)
-
-    draft["reported_by"] = current_user()["email"]
+    complaint = turn["complaint"]
+    complaint["reported_by"] = current_user()["email"]
     try:
         with lock:
-            probabilities = model.predict(draft)
+            probabilities = model.predict(complaint)  # GNN: complaint JSON -> source probability map
     except RuntimeError as exc:  # no trained checkpoint loaded
         return jsonify(error=str(exc)), 503
-    top = ranked(probabilities)[:3]
-    return jsonify(status="filed", complaint=draft, top_sources=top)
+    conv.reset()  # the next message starts a new complaint
+    return jsonify(status="filed", reply=turn["reply"], complaint=complaint, top_sources=ranked(probabilities)[:3])
+
+
+@app.post("/api/chat/reset")
+@login_required
+def chat_reset():
+    _session_chat().reset()
+    return jsonify(ok=True)
+
+
+@app.get("/api/llm/status")
+def llm_status_route():
+    return jsonify(llm_status())
 
 
 # ---------------------------------------------------------------- admin data
@@ -312,6 +353,8 @@ def clear_complaints():
 
 
 if __name__ == "__main__":
+    ok, detail = llm.status()
+    print(f"[EpiNexus] Chat model ({llm.name}): {'OK' if ok else detail}")
     if not getattr(model, "_trained", False):
         print(f"[EpiNexus] No checkpoint at {CHECKPOINT}. Train first: python gnn_model.py --epochs 30 --patience 6")
     port = int(os.environ.get("PORT", "5050"))  # 5000 is taken by AirPlay on macOS
