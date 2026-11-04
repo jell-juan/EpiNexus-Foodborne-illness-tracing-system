@@ -16,6 +16,8 @@ from flask import Flask, jsonify, render_template, request, session
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+from dotenv import load_dotenv
+load_dotenv(os.path.join(REPO, ".env"))
 for p in (REPO, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -24,6 +26,7 @@ from gnn_model import GNNModel  # noqa: E402
 from link_prior import bayesian_edge_probability  # noqa: E402
 from llm_chat import LLMChatSession, LLMUnavailable, backend_from_env  # noqa: E402
 from nlp_complaint import load_registry_from_sample_db  # noqa: E402
+from chat_api import extract_bill_image  # noqa: E402
 import auth  # noqa: E402
 from auth import admin_required, current_user, login_required  # noqa: E402
 
@@ -201,15 +204,36 @@ def _session_chat():
 @app.post("/api/chat")
 @login_required
 def chat():
-    body = request.get_json(silent=True) or {}
-    message = str(body.get("message") or "").strip()
-    if not message:
+    bill_image = request.files.get("bill_image")
+    if request.mimetype == "multipart/form-data":
+        message = str(request.form.get("message") or "").strip()
+    else:
+        body = request.get_json(silent=True) or {}
+        message = str(body.get("message") or "").strip()
+    if not message and not bill_image:
         return jsonify(error="Type a message first."), 400
     ok, detail = llm.status()
     if not ok:
         return jsonify(error=f"The chatbot's language model isn't available: {detail}", llm=llm_status()), 503
 
     conv = _session_chat()
+    if bill_image:
+        try:
+            bill = extract_bill_image(bill_image, registry=registry)
+            reply = conv.seed_bill(bill)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        except TimeoutError as exc:
+            return jsonify(error=str(exc)), 504
+        except RuntimeError as exc:
+            return jsonify(error=str(exc)), 503
+        except Exception:
+            app.logger.exception("Sarvam bill extraction failed")
+            return jsonify(error="I couldn't read that bill. Please try another clear JPEG or PNG, or continue by text."), 502
+        return jsonify(status="asking", reply=reply, missing=conv.missing,
+                       bill={"restaurant_name": bill.get("restaurant_name"),
+                             "ordered_items": bill.get("ordered_items"),
+                             "consumed_at": bill.get("consumed_at")})
     try:
         turn = conv.handle(message)
     except LLMUnavailable as exc:

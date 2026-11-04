@@ -4,7 +4,7 @@ This repository contains the heterogeneous graph model and supporting modules us
 
 ## Setup and training
 
-Use Python 3.10 or later. Install the single third-party dependency:
+Use Python 3.10 or later. Install the project dependencies:
 
 ```bash
 python -m pip install -r requirements.txt

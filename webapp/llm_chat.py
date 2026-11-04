@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -168,13 +169,18 @@ def _dish_lines(registry):
     return "\n".join(lines + extra)
 
 
-def system_prompt(registry, now, state, user_text):
-    hits = [r for s, r in registry.search(user_text or "restaurant", k=6) if s > 0.05] or registry.records[:6]
-    rest = "\n".join(f"- {r['name']} ({r.get('location') or 'unknown area'})" for r in hits)
+def system_prompt(registry, now, state, user_text, bill_items=None, bill_mode=False, use_restaurant_rag=True):
+    if use_restaurant_rag:
+        hits = [r for s, r in registry.search(user_text or "restaurant", k=6) if s > 0.05] or registry.records[:6]
+        rest = "\n".join(f"- {r['name']} ({r.get('location') or 'unknown area'})" for r in hits)
+    else:
+        rest = f"- {state.get('restaurant_name')} ({state.get('location') or 'area not found'})" if state.get("restaurant_name") else "No registry matches were used for this bill."
     return f"""You are EpiNexus, a kind assistant that records food-poisoning complaints for the food safety team in Pune.
 Current local time: {now.strftime('%A %d %B %Y, %H:%M')} (UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]}).
 
 Your job: collect the restaurant_name, its location (area or city) and the dish the person ate. Also ask about symptoms and roughly when they ate, if they haven't said. Ask ONE short, friendly question at a time. Don't repeat questions that are already answered.
+
+{(('The user uploaded a bill. Candidate ordered items from that bill: ' + ', '.join(bill_items or []) + '. Ask which of these they personally ate; do not assume they ate every listed item. The printed bill date is the source of truth for consumed_at; do not infer or change that date.' if state.get("consumed_at") else 'The user uploaded a bill without a readable date. Do not guess consumed_at; use an explicit date the user provides.') if bill_mode else '')}
 
 Never invent anything. Use null for what the user hasn't told you. Write names the way the user means them; if they clearly mean one of these registered restaurants, use its exact registered name:
 {rest}
@@ -219,7 +225,7 @@ def _parse_time(value, now):
     return dt
 
 
-def ground(raw, prev, registry, user_text, now):
+def ground(raw, prev, registry, user_text, now, allow_restaurant_rag=True):
     """Merge the model's fields into the previous state, keeping only what is supported."""
     raw = raw if isinstance(raw, dict) else {}
     tn = norm(user_text)
@@ -231,13 +237,17 @@ def ground(raw, prev, registry, user_text, now):
 
     name = _clean_str(raw.get("restaurant_name"))
     if name and _grounded(name, tn):
-        rec, score, amb = registry.resolve(name, st.get("location"))
-        if rec:
-            st.update(restaurant_name=rec["name"], registration_id=rec.get("registration_id"), registration_tier=rec.get("tier"))
-            if not st.get("location") and rec.get("location"):
-                st["location"] = rec["location"]
+        if allow_restaurant_rag:
+            rec, score, amb = registry.resolve(name, st.get("location"))
+            if rec:
+                st.update(restaurant_name=rec["name"], registration_id=rec.get("registration_id"), registration_tier=rec.get("tier"))
+                if not st.get("location") and rec.get("location"):
+                    st["location"] = rec["location"]
+            else:
+                st.update(restaurant_name=name, registration_id=None, registration_tier=None)
         else:
-            st.update(restaurant_name=name, registration_id=None, registration_tier=None)
+            # The bill supplied an ID; don't use name retrieval to replace it.
+            st["restaurant_name"] = name
 
     dish = _clean_str(raw.get("dish"))
     not_food = {"yesterday", "today", "tonight", "something", "food", "sick", "ill", "unwell", "it", "there", "meal"}
@@ -300,6 +310,29 @@ def to_complaint_json(st, now, model_label):
     return out
 
 
+def _bill_item_choice(message, items):
+    """Resolve an explicit bill item name or simple numbered/ordinal selection."""
+    text = norm(message)
+    if not text or not items:
+        return None
+    for item in items:
+        candidate = norm(item)
+        if candidate and (candidate in text or text == candidate):
+            return item
+    ordinals = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3,
+                "fourth": 4, "4th": 4, "fifth": 5, "5th": 5, "sixth": 6, "6th": 6,
+                "seventh": 7, "7th": 7, "eighth": 8, "8th": 8, "ninth": 9, "9th": 9,
+                "tenth": 10, "10th": 10}
+    for word, number in ordinals.items():
+        if re.search(rf"\b(?:the\s+)?{re.escape(word)}(?:\s+one)?\b", text):
+            return items[number - 1] if number <= len(items) else None
+    match = re.search(r"\b(?:item\s*)?(\d{1,2})(?:st|nd|rd|th)?(?:\s+one)?\b", text)
+    if match and ("item" in text or len(text.split()) <= 3):
+        number = int(match.group(1))
+        return items[number - 1] if 1 <= number <= len(items) else None
+    return None
+
+
 # ============================================================ conversation
 class LLMChatSession:
     def __init__(self, registry, backend):
@@ -309,6 +342,25 @@ class LLMChatSession:
 
     def reset(self):
         self.history, self.user_texts, self.state, self.turns_complete = [], [], empty_state(), 0
+        self.bill_items, self.bill_mode, self._bill_consumed_at = [], False, None
+
+    def seed_bill(self, bill):
+        """Start a bill-assisted complaint and return the required item-selection prompt."""
+        self.reset()
+        self.bill_mode = True
+        self.bill_items = list(bill.get("ordered_items") or [])[:20]
+        self._bill_consumed_at = bill.get("consumed_at")
+        for key in ("restaurant_name", "location", "registration_id", "registration_tier", "consumed_at"):
+            if bill.get(key) is not None:
+                self.state[key] = bill[key]
+        if self.bill_items:
+            choices = "; ".join(f"{i + 1}. {item}" for i, item in enumerate(self.bill_items[:10]))
+            reply = f"I found these items on the bill: {choices}. Which one did you eat?"
+        else:
+            reply = "I read the bill, but couldn't identify its food items. What did you eat from this order?"
+        self.history.append({"role": "assistant", "content": reply})
+        self.last_used = time.time()
+        return reply
 
     @property
     def missing(self):
@@ -321,9 +373,12 @@ class LLMChatSession:
         self.user_texts.append(msg)
         self.history.append({"role": "user", "content": msg})
         all_text = " ".join(self.user_texts)
+        selected_bill_item = _bill_item_choice(msg, self.bill_items) if self.bill_mode and not self.state.get("dish") else None
         public_state = {k: v for k, v in self.state.items() if k not in ("registration_id", "registration_tier")}
         public_state["ingredients"] = list(self.state["ingredients"])
-        messages = [{"role": "system", "content": system_prompt(self.registry, now, public_state, all_text)}] + self.history[-12:]
+        use_restaurant_rag = not (self.bill_mode and self.state.get("registration_id"))
+        messages = [{"role": "system", "content": system_prompt(self.registry, now, public_state, all_text,
+                                                                    self.bill_items, self.bill_mode, use_restaurant_rag)}] + self.history[-12:]
 
         try:
             raw = self.backend.chat(messages)
@@ -333,7 +388,17 @@ class LLMChatSession:
             self.history.pop(); self.user_texts.pop()
             raise LLMUnavailable(f"The language model didn't answer: {exc}") from exc
         data = parse_llm_json(raw) or {}
-        self.state = ground(data.get("complaint"), self.state, self.registry, all_text, now)
+        self.state = ground(data.get("complaint"), self.state, self.registry, all_text, now,
+                            allow_restaurant_rag=use_restaurant_rag)
+        if selected_bill_item:
+            canon, db_ings, conf = _canonical_dish(selected_bill_item, self.registry)
+            self.state["dish"] = canon
+            for ingredient in db_ings:
+                self.state["ingredients"][ingredient] = max(self.state["ingredients"].get(ingredient, 0), conf)
+        if self.bill_mode and self._bill_consumed_at:
+            # A printed receipt time is authoritative and cannot be overwritten
+            # by the dialogue model or a later guessed date.
+            self.state["consumed_at"] = self._bill_consumed_at
         missing = self.missing
         reply = _clean_str(data.get("reply"), 600) or ""
 

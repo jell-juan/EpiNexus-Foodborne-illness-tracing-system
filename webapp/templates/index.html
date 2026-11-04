@@ -88,9 +88,12 @@
     <div class="composer-wrap">
       <div class="chips" id="chips"></div>
       <form class="composer" id="composer" autocomplete="off">
+        <button class="attach" id="pick-bill" type="button" aria-label="Attach an optional bill image" title="Attach bill image">Bill</button>
+        <input id="bill-image" type="file" accept="image/jpeg,image/png" hidden>
         <textarea id="chat-input" rows="1" placeholder="Describe what happened…" aria-label="Your message"></textarea>
         <button class="send" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 12h14M12 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </form>
+      <div id="bill-name" class="bill-name" hidden></div>
     </div>
   </main>
 

@@ -8,8 +8,9 @@
   const TYPE = { restaurant: "Restaurant", distributor: "Distributor", farm: "Farm", dish: "Dish", ingredient: "Ingredient", unknown: "Node" };
   
   async function api(path, opts = {}) {
-    const res = await fetch(path, { headers: { "Content-Type": "application/json" }, credentials: "same-origin", ...opts,
-      body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const isForm = opts.body instanceof FormData;
+    const res = await fetch(path, { headers: isForm ? {} : { "Content-Type": "application/json" }, credentials: "same-origin", ...opts,
+      body: opts.body ? (isForm ? opts.body : JSON.stringify(opts.body)) : undefined });
     let data = {};
     try { data = await res.json(); } catch (_) { /* empty body */ }
     if (!res.ok) { const err = new Error(data.error || `Request failed (${res.status})`); err.status = res.status; err.field = data.field; throw err; }
@@ -33,7 +34,11 @@
     if (s < 60) return "just now"; if (s < 3600) return Math.round(s / 60) + " min ago";
     return Math.round(s / 3600) + " h ago";
   }
-  const fmtTime = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); };
+  const fmtTime = (iso) => {
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+    if (dateOnly) return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3])).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+    const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  };
   const sevPill = (s) => { s = Number(s) || 0; const c = s >= 8 ? "p-crit" : s >= 5 ? "p-warn" : "p-mute"; return `<span class="pill ${c}">Severity ${s}/10</span>`; };
 
   /* ================================================= meta / status */
@@ -95,13 +100,15 @@
       </div>`;
   }
 
-  async function send(text) {
-    text = text.trim(); if (!text || chat.busy) return;
-    addMsg("user", esc(text));
+  async function send(text, billFile = null) {
+    text = text.trim(); if ((!text && !billFile) || chat.busy) return;
+    addMsg("user", esc(text || `Uploaded bill image: ${billFile.name}`));
     chat.busy = true; $("#composer .send").disabled = true;
     const typing = addMsg("bot", "Thinking…", "typing");
     try {
-      const r = await api("/api/chat", { method: "POST", body: { message: text } });
+      let body = { message: text };
+      if (billFile) { body = new FormData(); body.append("message", text); body.append("bill_image", billFile); }
+      const r = await api("/api/chat", { method: "POST", body });
       typing.remove();
       if (r.status === "asking") { chat.missing = r.missing; addMsg("bot", esc(r.reply)); }
       else if (r.status === "filed") { chat.missing = null; addMsg("bot", filedCard(r.reply, r.complaint), "wide"); }
@@ -115,7 +122,18 @@
     }
   }
 
-  $("#composer").addEventListener("submit", (e) => { e.preventDefault(); const v = $("#chat-input").value; $("#chat-input").value = ""; autoGrow(); send(v); });
+  const billInput = $("#bill-image");
+  $("#pick-bill").addEventListener("click", () => billInput.click());
+  billInput.addEventListener("change", () => {
+    const name = billInput.files[0]?.name || "";
+    $("#bill-name").textContent = name ? `Bill image selected: ${name}` : "";
+    $("#bill-name").hidden = !name;
+  });
+  $("#composer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = $("#chat-input").value, file = billInput.files[0] || null;
+    $("#chat-input").value = ""; billInput.value = ""; $("#bill-name").hidden = true; autoGrow(); send(v, file);
+  });
   const input = $("#chat-input");
   function autoGrow() { input.style.height = "auto"; input.style.height = Math.min(120, input.scrollHeight) + "px"; }
   input.addEventListener("input", autoGrow);

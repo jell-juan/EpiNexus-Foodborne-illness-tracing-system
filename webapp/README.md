@@ -14,6 +14,8 @@ python webapp/app.py
 
 Open http://127.0.0.1:5050. If there is no checkpoint yet, train first: `python gnn_model.py --epochs 30 --patience 6`.
 
+Bill image upload is optional. Set `SARVAM_API_KEY` in the repository root `.env` file to enable JPEG and PNG receipt extraction with Sarvam Vision; text-only chat works without it.
+
 The first screen is **sign in**. Pick **Customer** or **Admin**, then sign in or create an account.
 
 - **Accounts:** one per Gmail address. People create a separate EpiNexus password (min 8 characters), stored hashed with scrypt in `webapp/users.json`. Never use your real Gmail password here.
